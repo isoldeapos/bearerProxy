@@ -7,7 +7,14 @@ A small local proxy that sits between AI-agent clients (Hermes, Odysseus, etc.) 
 1. **Auth rewrite** — the gateway requires `Authorization: Bearer <key>`, but some clients only know how to send `x-api-key`. The proxy accepts either and always forwards Bearer upstream. No secret is hardcoded; it relays whatever key the client sent.
 2. **`/v1/models` + `/v1` stub** — some clients probe these paths to confirm an endpoint is alive, but the real gateway only implements `POST /v1/messages`. The proxy answers them locally.
 3. **OpenAI ↔ Anthropic translation** — requests in OpenAI's `/v1/chat/completions` shape are translated to Anthropic's `/v1/messages` shape on the way in, and responses (including streams) are translated back on the way out.
-4. **Model pinning** — every request is forced to `qwen3.7-plus`, regardless of what the client selects, and it's the only model advertised on `/v1/models`.
+4. **Model pinning and Opus 5.5 cleanup** — every request is forced to `claude-opus-5-5` (override with `FORCED_MODEL`), regardless of what the client selects, and it's the only model advertised on `/v1/models`. Requests are also rewritten so Opus 5.5 accepts them:
+   - `max_tokens` — the client's value, raised to a floor that depends on the effort level (thinking tokens count against it) and capped at `MAX_TOKENS` (128K, Opus 5.5's maximum). Floors: `low` 8K, `medium` 16K, `high` 32K, `xhigh` 64K, `max` 128K.
+   - Effort — the client's own level is passed through (see `EFFORT` below); unrecognized values are dropped.
+   - Thinking — `disabled` or `enabled` with a budget becomes `adaptive` (Opus 5.5 always thinks).
+   - `temperature`, `top_p`, `top_k` — removed, since Opus 5.5 rejects them.
+   - `tool_choice` `any` / `tool` — relaxed to `auto`.
+
+   Each request logs one line showing what the client sent and what was forwarded.
 
 ## Usage
 
@@ -31,6 +38,10 @@ Env vars override the saved config:
 | Variable | Default | Purpose |
 |---|---|---|
 | `TARGET_HOST` / `TARGET_PORT` | from config | Upstream gateway address |
+| `FORCED_MODEL` | `claude-opus-5-5` | Model every request is pinned to and the only one on `/v1/models` |
+| `MAX_TOKENS` | `128000` | Upper cap on `max_tokens` (Opus 5.5's maximum; the gateway rejects anything higher). Only a cap; you pay for tokens actually generated |
+| `EFFORT` | unset | By default the client's effort is used (Hermes `reasoning_effort`, mapped: `minimal`→`low`, `ultra`→`max`), falling back to Opus 5.5's `medium`. Set to `low`, `medium`, `high`, `xhigh` or `max` to force one level for every request |
+| `NONSTREAM_TIMEOUT_MS` | `600000` | Header timeout for non-streaming requests, which only get headers once the full answer is generated |
 | `UPSTREAM_TIMEOUT_MS` | `60000` | How long to wait for upstream response *headers* (streams aren't killed mid-response) |
 | `UPSTREAM_RETRIES` | `2` | Re-attempts on 502/503/504, connection errors, and header timeouts |
 | `RETRY_BASE_DELAY_MS` | `500` | Retry backoff base (doubles each attempt) |

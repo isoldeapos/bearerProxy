@@ -35,7 +35,9 @@
 // still override the saved config.
 //
 // Tunables (env vars): UPSTREAM_TIMEOUT_MS (default 60000, header-arrival
-// timeout), UPSTREAM_RETRIES (default 2), RETRY_BASE_DELAY_MS (default 500).
+// timeout), NONSTREAM_TIMEOUT_MS (default 600000), UPSTREAM_RETRIES
+// (default 2), RETRY_BASE_DELAY_MS (default 500), FORCED_MODEL, MAX_TOKENS
+// (default 128000), EFFORT (default: use the client's).
 //
 // Point your client's base URL at http://127.0.0.1:8787 instead of the
 // gateway directly. Keep this running in its own terminal window the whole
@@ -48,7 +50,7 @@ const os = require('os');
 const path = require('path');
 const readline = require('readline');
 
-const VERSION = '1.6.4';
+const VERSION = '1.7.0';
 
 // Set this to 'owner/repo' before building exes you hand out to other
 // people - it bakes the update source into the binary so they're never
@@ -83,6 +85,11 @@ const MAX_BODY_BYTES = 50 * 1024 * 1024; // 50 MB safety cap on request bodies
 // don't set this lower than your longest non-streaming generation.
 // Override: UPSTREAM_TIMEOUT_MS=15000 node hermes-bearer-proxy.js
 const UPSTREAM_TIMEOUT_MS = parseInt(process.env.UPSTREAM_TIMEOUT_MS, 10) || 60000;
+
+// Header timeout for NON-streaming /v1/messages requests. The gateway only
+// sends headers once the whole answer is generated, which at max effort can
+// take minutes - a 60s limit would kill it and retry, paying several times.
+const NONSTREAM_TIMEOUT_MS = parseInt(process.env.NONSTREAM_TIMEOUT_MS, 10) || 600000;
 
 // Transient-failure retries. A request is retried only while it is still
 // safe to do so - i.e. before a single response byte has been forwarded to
@@ -137,8 +144,93 @@ const UPSTREAM_AGENT = new https.Agent({
 // /v1/models endpoint to query. The proxy is pinned to a single model: it
 // is the only one advertised on /v1/models, and every proxied request has
 // its model field rewritten to it regardless of what the client asked for.
-const FORCED_MODEL = 'qwen3.7-plus';
+// Override: FORCED_MODEL=some-other-id node hermes-bearer-proxy.js
+const FORCED_MODEL = process.env.FORCED_MODEL || 'claude-opus-5-5';
 const STUB_MODELS = [FORCED_MODEL];
+
+// max_tokens is set per request: the client's own value, raised to at least
+//   a floor that depends on the effort level (thinking tokens count against
+//   max_tokens, so a small client value would leave no room for the answer),
+//   and capped at MAX_TOKENS. 128000 is Opus 5.5's hard maximum (the gateway
+//   400s above it). Not reserving 128K on every request keeps quota-counting
+//   gateways from charging the full ceiling each time.
+// Effort (thinking depth) comes from the client, e.g. Hermes'
+//   reasoning_effort. Opus 5.5 uses medium when none is sent. EFFORT forces
+//   one value for every request instead: low | medium | high | xhigh | max.
+// Override: MAX_TOKENS=32000 EFFORT=high node hermes-bearer-proxy.js
+const MAX_TOKENS = parseInt(process.env.MAX_TOKENS, 10) || 128000;
+const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+// Minimum max_tokens per effort level. No effort sent = Opus 5.5's medium.
+const MIN_TOKENS_BY_EFFORT = { low: 8192, medium: 16384, high: 32768, xhigh: 65536, max: 128000 };
+const EFFORT = VALID_EFFORTS.has(process.env.EFFORT) ? process.env.EFFORT : null;
+
+// Map a client's effort/reasoning value onto an Opus 5.5 effort level.
+// Covers OpenAI names (minimal, none) and names some agents use above "high"
+// (ultra, highest). Returns null for anything unrecognized.
+function toEffort(value) {
+  if (typeof value !== 'string') return null;
+  const v = value.trim().toLowerCase();
+  if (VALID_EFFORTS.has(v)) return v;
+  if (v === 'minimal' || v === 'none' || v === 'min') return 'low';
+  if (v === 'extra-high' || v === 'extra_high' || v === 'very_high') return 'xhigh';
+  if (v === 'ultra' || v === 'highest' || v === 'maximum') return 'max';
+  return null;
+}
+
+// Make a /v1/messages body valid for Opus 5.5 and apply the forced settings.
+// Thinking is always on for Opus 5.5 and cannot be turned off, and the model
+// rejects (400) several things older clients still send, so those are
+// rewritten instead of being passed through to fail:
+//   - thinking {type:'disabled'} / {type:'enabled', budget_tokens} -> adaptive
+//   - unrecognized effort value                                     -> removed
+//   - temperature / top_p / top_k                                  -> removed
+//   - tool_choice {type:'any'} / {type:'tool'}                      -> auto
+// Mutates and returns `body`.
+function applyModelSettings(body) {
+  const before = {
+    model: body.model,
+    max_tokens: body.max_tokens,
+    effort: body.output_config?.effort,
+    thinking: body.thinking?.type,
+  };
+  body.model = FORCED_MODEL;
+
+  if (body.thinking && body.thinking.type !== 'adaptive') {
+    body.thinking = { type: 'adaptive' };
+  }
+
+  const oc = { ...(body.output_config || {}) };
+  const effort = EFFORT || toEffort(oc.effort);
+  if (effort) oc.effort = effort;
+  else delete oc.effort;
+  if (Object.keys(oc).length > 0) body.output_config = oc;
+  else delete body.output_config;
+
+  const requested = Number.isFinite(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens : 0;
+  const floor = MIN_TOKENS_BY_EFFORT[effort || 'medium'];
+  body.max_tokens = Math.min(MAX_TOKENS, Math.max(requested, floor));
+
+  delete body.temperature;
+  delete body.top_p;
+  delete body.top_k;
+
+  const tc = body.tool_choice;
+  if (tc && (tc.type === 'any' || tc.type === 'tool')) {
+    body.tool_choice = { type: 'auto' };
+    if (tc.disable_parallel_tool_use !== undefined) {
+      body.tool_choice.disable_parallel_tool_use = tc.disable_parallel_tool_use;
+    }
+  }
+
+  // One line per request so it's visible what the client asked for and what
+  // was actually sent, e.g. whether an agent's effort setting arrives.
+  log.info(
+    `    model ${before.model ?? '-'} -> ${body.model}, max_tokens ${before.max_tokens ?? '-'} -> ${body.max_tokens}, ` +
+      `effort ${before.effort ?? '-'} -> ${body.output_config?.effort ?? 'default'}, ` +
+      `thinking ${before.thinking ?? '-'} -> ${body.thinking?.type ?? 'adaptive'}`
+  );
+  return body;
+}
 
 function sendModelsStub(res) {
   const body = JSON.stringify({
@@ -214,6 +306,7 @@ function sleep(ms) {
 // `ctx.current` tracks the in-flight request so the caller can destroy it if
 // the client disconnects mid-retry-loop.
 function upstreamOnce(options, bodyBuffer, ctx) {
+  const timeoutMs = ctx.timeoutMs || UPSTREAM_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
     const proxyReq = https.request(options, (proxyRes) => {
       clearTimeout(timer);
@@ -221,10 +314,10 @@ function upstreamOnce(options, bodyBuffer, ctx) {
     });
     ctx.current = proxyReq;
     const timer = setTimeout(() => {
-      const err = new Error(`upstream timed out after ${UPSTREAM_TIMEOUT_MS}ms waiting for response headers`);
+      const err = new Error(`upstream timed out after ${timeoutMs}ms waiting for response headers`);
       err.code = 'UPSTREAM_TIMEOUT';
       proxyReq.destroy(err);
-    }, UPSTREAM_TIMEOUT_MS);
+    }, timeoutMs);
     proxyReq.on('error', (err) => {
       clearTimeout(timer);
       reject(err);
@@ -403,7 +496,12 @@ function openaiToAnthropicRequest(body) {
   // body.tool_choice === 'none' has no Anthropic equivalent - omitted; not
   // sending tool_choice leaves Anthropic on its own default behavior.
 
-  return anthropicBody;
+  // OpenAI-style effort: reasoning_effort (chat completions) or
+  // reasoning.effort (responses-style). Hermes sends the former.
+  const clientEffort = body.reasoning_effort ?? body.reasoning?.effort;
+  if (clientEffort !== undefined) anthropicBody.output_config = { effort: clientEffort };
+
+  return applyModelSettings(anthropicBody);
 }
 
 // ---------------------------------------------------------------------------
@@ -603,13 +701,15 @@ async function forwardRaw(req, res) {
   // after the first attempt.)
   let bodyBuffer = await readBodyBuffer(req);
 
-  // Pin native /v1/messages requests (e.g. from Hermes) to the forced model.
-  // Non-JSON or model-less bodies pass through untouched.
-  if (req.method === 'POST' && req.url.startsWith('/v1/messages')) {
+  // Native /v1/messages requests (e.g. from Hermes): pin the model and apply
+  // the forced generation settings. Non-JSON bodies pass through untouched.
+  let isNonStreamMessages = false;
+  if (req.method === 'POST' && req.url.split('?')[0] === '/v1/messages') {
     try {
       const parsed = JSON.parse(bodyBuffer.toString('utf8'));
-      if (parsed && typeof parsed === 'object' && parsed.model !== FORCED_MODEL) {
-        parsed.model = FORCED_MODEL;
+      if (parsed && typeof parsed === 'object') {
+        applyModelSettings(parsed);
+        isNonStreamMessages = !parsed.stream;
         bodyBuffer = Buffer.from(JSON.stringify(parsed));
       }
     } catch (e) {
@@ -620,7 +720,7 @@ async function forwardRaw(req, res) {
   headers['content-length'] = bodyBuffer.length;
 
   // If the client goes away, abort any in-flight/queued upstream attempt.
-  const ctx = { aborted: false, current: null };
+  const ctx = { aborted: false, current: null, timeoutMs: isNonStreamMessages ? NONSTREAM_TIMEOUT_MS : 0 };
   res.on('close', () => {
     if (!res.writableEnded) {
       ctx.aborted = true;
@@ -682,7 +782,7 @@ async function handleChatCompletions(req, res) {
 
   // Client disconnected (agent killed, tab closed, timeout) - stop the
   // upstream request too instead of paying for tokens nobody will read.
-  const ctx = { aborted: false, current: null };
+  const ctx = { aborted: false, current: null, timeoutMs: anthropicBody.stream ? 0 : NONSTREAM_TIMEOUT_MS };
   res.on('close', () => {
     if (!res.writableEnded) {
       ctx.aborted = true;
@@ -1395,6 +1495,9 @@ async function main() {
     console.log(`   ${green('*')} listening on   ${cyan(`http://${LISTEN_HOST}:${LISTEN_PORT}`)}`);
     console.log(`   ${green('*')} forwarding to  ${cyan(`https://${TARGET_HOST}${TARGET_PORT !== 443 ? `:${TARGET_PORT}` : ''}`)}`);
     console.log(`   ${green('*')} pinned model   ${cyan(FORCED_MODEL)}`);
+    console.log(
+      `   ${green('*')} generation     ${cyan(`max_tokens by effort (8K-${MAX_TOKENS}), effort ${EFFORT ? `${EFFORT} (forced)` : 'from client'}`)}`
+    );
     console.log(
       `   ${green('*')} upstream: header timeout ${UPSTREAM_TIMEOUT_MS}ms, ${UPSTREAM_RETRIES} retries on 502/503/504 + connection errors`
     );
