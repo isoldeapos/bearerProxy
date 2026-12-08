@@ -50,10 +50,13 @@ Retries only happen before any response byte reaches the client, so they never c
 
 ## Updates
 
-On startup the proxy checks `version.json` on this repo's `main` branch.
+The proxy updates itself. It checks `version.json` on this repo's `main` branch at startup and then every 6 hours (`UPDATE_CHECK_HOURS`, `0` turns the background check off).
 
-- **Compiled executables** auto-update from GitHub releases and relaunch (opt out with `"auto_update": false` in `~/.hermes-proxy/config.json`). You can also update manually with `--self-update`.
-- **Running from source**: update with `git pull`.
+- **Compiled executables** download the new release, swap it in and relaunch. You can also update manually with `--self-update`.
+- **Running the `.js`** (node, Docker): the new script is downloaded from the release tag into `~/.hermes-proxy/scripts/`, checked, and run from there. The original file is never modified, so read-only mounts and git checkouts work. After a restart without network, the newest downloaded version still starts.
+- A running proxy switches to a new version once no request is in flight.
+- An update that fails never stops the proxy: it logs a warning and keeps running the version it has.
+- Opt out with `"auto_update": false` in `~/.hermes-proxy/config.json` or `AUTO_UPDATE=0`. The proxy then only logs that a newer version exists.
 
 ## License
 

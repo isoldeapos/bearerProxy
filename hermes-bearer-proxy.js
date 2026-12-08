@@ -28,6 +28,8 @@
 //   node hermes-bearer-proxy.js          (single run)
 //   ./run-proxy.sh                       (supervised - auto-restarts on crash)
 //
+// Updates itself from GitHub (see README "Updates"); AUTO_UPDATE=0 turns it off.
+//
 // On first run it asks for your gateway host and (optionally) a GitHub repo
 // to check for updates, then saves both to ~/.hermes-proxy/config.json. The
 // gateway address never lives in this file, so the script can be published
@@ -50,7 +52,7 @@ const os = require('os');
 const path = require('path');
 const readline = require('readline');
 
-const VERSION = '1.7.0';
+const VERSION = '1.7.1';
 
 // Set this to 'owner/repo' before building exes you hand out to other
 // people - it bakes the update source into the binary so they're never
@@ -959,12 +961,12 @@ async function resolveConfig() {
 }
 
 // ---------------------------------------------------------------------------
-// Update check (non-blocking, best-effort)
+// Update check (best-effort)
 // ---------------------------------------------------------------------------
-// Fetches version.json from the repo's default branch and prints a notice if
-// it's newer than VERSION. Never blocks or crashes startup - any failure is
-// silently ignored. Notify-only by design: auto-replacing a running script/
-// binary is a separate, riskier step.
+// Fetches version.json from the repo's default branch and compares it with
+// VERSION. Never blocks or crashes startup - any failure is logged and the
+// current version keeps running. Installing is below: selfUpdate (exe) and
+// stageScriptUpdate (.js).
 function semverNewer(remote, local) {
   const r = String(remote).split('.').map(Number);
   const l = String(local).split('.').map(Number);
@@ -979,10 +981,12 @@ function semverNewer(remote, local) {
 function httpGetFollow(url, redirectsLeft = 5) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
-    const req = https.get(
+    // http:// is only for tests and self-hosted mirrors (UPDATE_*_URL).
+    const lib = u.protocol === 'http:' ? http : https;
+    const req = lib.get(
       {
         hostname: u.hostname,
-        port: u.port || 443,
+        port: u.port || (u.protocol === 'http:' ? 80 : 443),
         path: u.pathname + u.search,
         headers: { 'user-agent': `hermes-bearer-proxy/${VERSION}` },
         timeout: 30000,
@@ -1026,11 +1030,10 @@ async function fetchRemoteVersion(repo) {
   return JSON.parse(raw).version;
 }
 
-// Startup gate for setups that can't self-update (running the .js, or
-// auto_update disabled): an outdated proxy REFUSES to start - update first.
-// If the check itself fails (offline, GitHub down) we can't tell whether
-// we're outdated, so we start anyway rather than brick offline users.
-async function enforceUpdate(repo) {
+// Notice for setups with auto-update turned off ("auto_update": false or
+// AUTO_UPDATE=0). Never blocks startup: an outdated proxy still runs, because
+// a working older version beats no proxy at all.
+async function notifyIfOutdated(repo) {
   if (!repo) {
     log.update('no update repo configured - skipping update check');
     return;
@@ -1044,11 +1047,232 @@ async function enforceUpdate(repo) {
     return;
   }
   if (semverNewer(remote, VERSION)) {
-    const how = IS_COMPILED ? 'run with --self-update to install it' : 'update with git pull';
-    log.error(`v${remote} is available and you have v${VERSION} - this version will not run until updated. ${how}, then start again.`);
-    return exitWithPause(1);
+    log.warn(`[update] v${remote} is available (you have v${VERSION}) - auto-update is off, so starting v${VERSION}`);
+    return;
   }
   log.update(green(`you're up to date (v${VERSION})`));
+}
+
+// ---------------------------------------------------------------------------
+// Script self-update (running the .js with node)
+// ---------------------------------------------------------------------------
+// The .js can't assume it may overwrite itself (read-only Docker mounts, git
+// checkouts), so a newer version is downloaded into ~/.hermes-proxy/scripts/
+// and run from there as a child of this process (see runWrapperLoop). The
+// file next to you stays as it is; a restart without network still starts
+// the newest cached version.
+const SCRIPT_CACHE_DIR = path.join(os.homedir(), '.hermes-proxy', 'scripts');
+const SCRIPT_CACHE_RE = /^hermes-bearer-proxy-v(\d+\.\d+\.\d+)\.js$/;
+const KEEP_CACHED_SCRIPTS = 2;
+
+// Downloads come from the release tag, not main, so the file always matches
+// the version it claims to be.
+function scriptUrl(repo, version) {
+  return (
+    process.env.UPDATE_SCRIPT_URL ||
+    `https://raw.githubusercontent.com/${repo}/v${version}/hermes-bearer-proxy.js`
+  ).replace('{version}', version);
+}
+
+// A cached file is only trusted if it declares the version in its name.
+function scriptDeclaresVersion(file, version) {
+  try {
+    return fs.readFileSync(file, 'utf8').includes(`const VERSION = '${version}';`);
+  } catch (e) {
+    return false;
+  }
+}
+
+function cachedScripts() {
+  let names;
+  try {
+    names = fs.readdirSync(SCRIPT_CACHE_DIR);
+  } catch (e) {
+    return [];
+  }
+  return names
+    .map((name) => {
+      const m = SCRIPT_CACHE_RE.exec(name);
+      return m && { version: m[1], path: path.join(SCRIPT_CACHE_DIR, name) };
+    })
+    .filter(Boolean)
+    .sort((a, b) => (semverNewer(a.version, b.version) ? -1 : semverNewer(b.version, a.version) ? 1 : 0));
+}
+
+// Newest cached script that is newer than this one, or null.
+function newestCachedScript() {
+  for (const s of cachedScripts()) {
+    if (!semverNewer(s.version, VERSION)) return null;
+    if (scriptDeclaresVersion(s.path, s.version)) return s;
+  }
+  return null;
+}
+
+function pruneCachedScripts() {
+  for (const s of cachedScripts().slice(KEEP_CACHED_SCRIPTS)) {
+    try {
+      fs.unlinkSync(s.path);
+    } catch (e) {
+      /* in use or gone - try again next time */
+    }
+  }
+}
+
+// Downloads and checks the newer script if there is one. Returns the staged
+// version, or null if already up to date. Throws if the download or check
+// fails; the caller keeps running the current version.
+async function stageScriptUpdate(repo) {
+  log.update('checking for updates...');
+  const remote = await fetchRemoteVersion(repo);
+  if (!semverNewer(remote, VERSION)) {
+    log.update(green(`you're up to date (v${VERSION})`));
+    return null;
+  }
+  const dest = path.join(SCRIPT_CACHE_DIR, `hermes-bearer-proxy-v${remote}.js`);
+  if (scriptDeclaresVersion(dest, remote)) {
+    log.update(`v${remote} is already downloaded`);
+    return remote;
+  }
+  fs.mkdirSync(SCRIPT_CACHE_DIR, { recursive: true, mode: 0o700 });
+  const url = scriptUrl(repo, remote);
+  log.update(`updating v${VERSION} -> v${remote}`);
+  log.update(`downloading ${url}`);
+  // Ends in .js so node --check accepts it; the leading dot keeps it out of
+  // the cache listing until it has passed the checks.
+  const tmp = path.join(SCRIPT_CACHE_DIR, `.download-v${remote}.js`);
+  await downloadToFile(url, tmp);
+  try {
+    if (!scriptDeclaresVersion(tmp, remote)) {
+      throw new Error(`downloaded file is not v${remote}`);
+    }
+    // Syntax check before trusting it. node --check only; bun has no
+    // equivalent, and the version check above already rules out error pages.
+    if (path.basename(process.execPath).toLowerCase().startsWith('node')) {
+      const r = require('child_process').spawnSync(process.execPath, ['--check', tmp], { encoding: 'utf8' });
+      if (r.status !== 0) throw new Error(`downloaded v${remote} failed a syntax check`);
+    }
+    fs.renameSync(tmp, dest);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch (e) {
+      /* already gone */
+    }
+    throw err;
+  }
+  pruneCachedScripts();
+  log.update(green(`downloaded v${remote}`));
+  return remote;
+}
+
+// ---------------------------------------------------------------------------
+// Background update checks + switching over
+// ---------------------------------------------------------------------------
+// A long-running proxy re-checks every UPDATE_CHECK_HOURS (default 6, 0 turns
+// it off). Once a newer version is downloaded it waits until no request is in
+// flight, stops listening, and hands over:
+//   - child of a wrapper (HERMES_WRAPPED=1): exit with RESTART_FOR_UPDATE and
+//     the wrapper starts the new version
+//   - under run-proxy.sh (HERMES_SUPERVISED=1): exit 0, the supervisor restarts
+//   - otherwise: become the wrapper and start the new version as a child
+const RESTART_FOR_UPDATE = 75;
+const UPDATE_CHECK_HOURS = (() => {
+  const v = parseFloat(process.env.UPDATE_CHECK_HOURS);
+  return Number.isFinite(v) && v >= 0 ? v : 6;
+})();
+const IDLE_WAIT_MAX_MS = 60 * 60 * 1000;
+const DRAIN_MAX_MS = 10 * 60 * 1000;
+let inFlight = 0;
+let switchingVersions = false;
+
+function startBackgroundUpdateChecks(repo) {
+  if (!UPDATE_CHECK_HOURS) return;
+  const timer = setInterval(async () => {
+    if (switchingVersions) return;
+    try {
+      const ready = IS_COMPILED || process.env.HERMES_SELF_UPDATE_TARGET
+        ? await selfUpdate(repo)
+        : !!(await stageScriptUpdate(repo));
+      if (!ready) return;
+      switchingVersions = true;
+      clearInterval(timer);
+      await switchToNewVersion();
+    } catch (err) {
+      if (err.updateDeferred) {
+        log.warn(`[update] ${err.message}`);
+        return;
+      }
+      log.warn(`[update] background update failed (${err.message}) - keeping v${VERSION}, will retry later`);
+    }
+  }, UPDATE_CHECK_HOURS * 3600 * 1000);
+  timer.unref();
+}
+
+async function switchToNewVersion() {
+  if (inFlight > 0) {
+    log.update(`new version ready - switching once ${inFlight} in-flight request(s) finish`);
+    const deadline = Date.now() + IDLE_WAIT_MAX_MS;
+    while (inFlight > 0 && Date.now() < deadline) await sleep(1000);
+  }
+  log.update('switching to the new version');
+  const closed = new Promise((resolve) => server.close(resolve));
+  if (server.closeIdleConnections) server.closeIdleConnections();
+  if (!process.env.HERMES_WRAPPED && !process.env.HERMES_SUPERVISED) {
+    // The port is free as soon as server.close() runs; anything still in
+    // flight finishes in this process while the new version starts.
+    return runWrapperLoop();
+  }
+  await Promise.race([closed, sleep(DRAIN_MAX_MS)]);
+  process.exit(process.env.HERMES_WRAPPED ? RESTART_FOR_UPDATE : 0);
+}
+
+// Runs the newest version as a child in this console and passes its exit
+// code through. When the child exits with RESTART_FOR_UPDATE it has
+// downloaded a newer version, so start that one. The window stays open,
+// logs keep streaming, and Ctrl+C / docker stop reach the child.
+function runWrapperLoop() {
+  const compiled = IS_COMPILED || process.env.HERMES_SELF_UPDATE_TARGET;
+  const target = process.env.HERMES_SELF_UPDATE_TARGET || process.execPath;
+  let child = null;
+  let stopping = false;
+  const startNext = () => {
+    let cmd = target;
+    let args = process.argv.slice(2);
+    if (!compiled) {
+      const next = newestCachedScript();
+      if (!next) {
+        log.error('no newer downloaded version to start - exiting');
+        return exitWithPause(1);
+      }
+      cmd = process.execPath;
+      args = [...process.execArgv, next.path, ...args];
+      log.update(`starting v${next.version}`);
+    }
+    child = require('child_process').spawn(cmd, args, {
+      stdio: 'inherit',
+      env: { ...process.env, HERMES_WRAPPED: '1' },
+    });
+    child.on('exit', (code, signal) => {
+      if (code === RESTART_FOR_UPDATE && !stopping) return startNext();
+      // Killed by a signal we passed on (docker stop, Ctrl+C) is a clean stop.
+      process.exit(code ?? (stopping ? 0 : 1));
+    });
+    child.on('error', (err) => {
+      log.error(`failed to start the new version: ${err.message}`);
+      exitWithPause(1);
+    });
+  };
+  // Ctrl+C in a console reaches every process in the group, so the child
+  // gets it directly. Without a terminal (Docker, services) pass it on.
+  process.on('SIGINT', () => {
+    stopping = true;
+    if (!process.stdin.isTTY && child) child.kill('SIGINT');
+  });
+  process.on('SIGTERM', () => {
+    stopping = true;
+    if (child) child.kill('SIGTERM');
+  });
+  startNext();
 }
 
 // ---------------------------------------------------------------------------
@@ -1194,24 +1418,9 @@ async function selfUpdate(repo) {
 }
 
 // ---------------------------------------------------------------------------
-// Relaunch + friendly exits (double-clicked exe ergonomics)
+// Friendly exits (double-clicked exe ergonomics)
 // ---------------------------------------------------------------------------
-// After an update, run the new binary as a child in THIS console and wait
-// for it. The window stays open, logs keep streaming into it, and Ctrl+C /
-// closing the window stops the proxy - no orphaned background copy. The old
-// process lingers only as a thin wrapper passing the exit code through.
-function relaunchInPlace(target, args) {
-  const child = require('child_process').spawn(target, args, { stdio: 'inherit' });
-  // Ctrl+C is delivered to every process in the console group. Let the
-  // child handle it and shut down; this wrapper just follows it out.
-  process.on('SIGINT', () => {});
-  process.on('SIGTERM', () => child.kill('SIGTERM'));
-  child.on('exit', (code) => process.exit(code ?? 0));
-  child.on('error', (err) => {
-    log.error(`failed to relaunch as the new version: ${err.message}`);
-    exitWithPause(1);
-  });
-}
+// (Relaunching as a new version is runWrapperLoop, next to the update code.)
 
 // Ask a proxy instance already holding our port to shut down (loopback
 // only, so nothing off-machine can reach it). Resolves true only if the
@@ -1268,7 +1477,9 @@ const server = http.createServer((req, res) => {
   res.on('finish', () => {
     log.info(`${dim('<--')} ${req.method} ${req.url} ${statusColor(res.statusCode)} ${dim(`${Date.now() - startedAt}ms`)}`);
   });
+  inFlight++;
   res.on('close', () => {
+    inFlight--;
     if (!res.writableFinished) {
       log.warn(`<-- ${req.method} ${req.url} client disconnected after ${Date.now() - startedAt}ms`);
     }
@@ -1394,7 +1605,7 @@ async function main() {
 
   // A fully-downloaded update whose swap failed last time (locked file) -
   // finish installing it before anything else, then relaunch as the new
-  // version. If the file is still locked, refuse to run the stale version.
+  // version. If the file is still locked, run this version for now.
   if ((IS_COMPILED || process.env.HERMES_SELF_UPDATE_TARGET) && fs.existsSync(updateTarget + '.new')) {
     log.update('found a downloaded update from a previous run - installing it now...');
     try {
@@ -1405,24 +1616,25 @@ async function main() {
         process.exit(0);
       }
       log.update('starting the new version in this window...');
-      return relaunchInPlace(updateTarget, process.argv.slice(2));
+      return runWrapperLoop();
     } catch (err) {
       if (LOCK_ERROR_CODES.has(err.code)) {
-        log.error(
-          `could not install the pending update (${err.message}) - refusing to run the outdated version. ` +
-            'Check antivirus or cloud-sync (OneDrive/Dropbox) locks on the executable, then start again.'
+        // Keep the .new for the next start and run this version meanwhile.
+        log.warn(
+          `[update] could not install the pending update (${err.message}) - starting v${VERSION} for now. ` +
+            'Check antivirus or cloud-sync (OneDrive/Dropbox) locks on the executable.'
         );
-        return exitWithPause(1);
+      } else {
+        // Not a lock problem - the saved download is no good here (bad
+        // permissions, wrong filesystem, corrupt file). Discard it and fall
+        // through to the normal update flow, which re-downloads if needed.
+        try {
+          fs.unlinkSync(updateTarget + '.new');
+        } catch (e) {
+          /* already gone */
+        }
+        log.warn(`[update] discarded the pending update (${err.message}) - will re-download if still needed`);
       }
-      // Not a lock problem - the saved download is no good here (bad
-      // permissions, wrong filesystem, corrupt file). Discard it and fall
-      // through to the normal update flow, which re-downloads if needed.
-      try {
-        fs.unlinkSync(updateTarget + '.new');
-      } catch (e) {
-        /* already gone */
-      }
-      log.warn(`[update] discarded the pending update (${err.message}) - will re-download if still needed`);
     }
   }
 
@@ -1436,52 +1648,41 @@ async function main() {
   const cfg = await resolveConfig();
   const updateRepo = process.env.UPDATE_REPO || cfg.update_repo || DEFAULT_UPDATE_REPO;
 
-  // Auto-update at startup (compiled exe only; opt out with
-  // "auto_update": false in the config). Best-effort: any failure - repo
-  // unreachable, asset missing - logs a warning and starts the current
-  // version instead. When an update IS installed:
-  //   - under run-proxy.sh (HERMES_SUPERVISED=1): exit and let the
+  // Auto-update at startup, for the compiled exe and the .js alike. Opt out
+  // with "auto_update": false in the config or AUTO_UPDATE=0. Best-effort and
+  // never blocking: if checking, downloading or installing fails, this
+  // version starts anyway. When a newer version IS installed:
+  //   - exe under run-proxy.sh (HERMES_SUPERVISED=1): exit and let the
   //     supervisor restart, which picks up the new binary
-  //   - standalone: spawn the new binary detached and exit, so a
-  //     double-clicked exe seamlessly becomes the new version
-  const canSelfReplace = IS_COMPILED || process.env.HERMES_SELF_UPDATE_TARGET;
-  if (canSelfReplace && updateRepo && cfg.auto_update !== false) {
+  //   - otherwise: run the new version as a child in this window
+  // A wrapped child (HERMES_WRAPPED=1) skips this: its wrapper just did it.
+  const compiled = IS_COMPILED || process.env.HERMES_SELF_UPDATE_TARGET;
+  const autoUpdate = !!updateRepo && cfg.auto_update !== false && process.env.AUTO_UPDATE !== '0';
+  if (!autoUpdate) {
+    await notifyIfOutdated(updateRepo);
+  } else if (!process.env.HERMES_WRAPPED) {
     try {
-      const updated = await selfUpdate(updateRepo);
-      if (updated) {
-        if (process.env.HERMES_SUPERVISED) {
-          log.update('exiting so the supervisor restarts the new version');
-          process.exit(0);
+      if (compiled) {
+        if (await selfUpdate(updateRepo)) {
+          if (process.env.HERMES_SUPERVISED) {
+            log.update('exiting so the supervisor restarts the new version');
+            process.exit(0);
+          }
+          log.update('starting the new version in this window...');
+          return runWrapperLoop();
         }
-        const target = process.env.HERMES_SELF_UPDATE_TARGET || process.execPath;
-        log.update('starting the new version in this window...');
-        return relaunchInPlace(target, process.argv.slice(2));
+      } else {
+        await stageScriptUpdate(updateRepo);
       }
     } catch (err) {
-      if (err.updateDeferred) {
-        // Download succeeded but the executable was locked. Exit now: the
-        // next start installs the saved .new before serving anything.
-        log.error(`[update] ${err.message}`);
-        log.error('[update] exiting - start again to install the downloaded update');
-        return exitWithPause(1);
-      }
-      // Couldn't check or download. If we managed to learn we're outdated,
-      // fail closed - an outdated proxy must not run. Otherwise (offline,
-      // GitHub down) start the current version rather than brick the user.
-      let outdated = false;
-      try {
-        outdated = semverNewer(await fetchRemoteVersion(updateRepo), VERSION);
-      } catch (e) {
-        /* couldn't tell */
-      }
-      if (outdated) {
-        log.error(`[update] auto-update failed (${err.message}) and v${VERSION} is outdated - refusing to start until updated`);
-        return exitWithPause(1);
-      }
-      log.warn(`[update] auto-update failed (${err.message}) - could not confirm a newer version, starting v${VERSION}`);
+      // Download succeeded but the exe was locked: the saved .new is
+      // installed on the next start. Anything else (offline, GitHub down,
+      // missing asset): try again later. Either way, run this version now.
+      log.warn(`[update] ${err.message}`);
+      log.warn(`[update] auto-update did not finish - starting v${VERSION}, will retry in the background`);
     }
-  } else {
-    await enforceUpdate(updateRepo);
+    // .js: a newer script from this check or an earlier one (works offline).
+    if (!compiled && newestCachedScript()) return runWrapperLoop();
   }
 
   server.listen(LISTEN_PORT, LISTEN_HOST, () => {
@@ -1504,6 +1705,8 @@ async function main() {
     console.log('   Translates OpenAI /v1/chat/completions <-> Anthropic /v1/messages, and rewrites auth headers.');
     console.log(`\n   ${green('Script is ready to use!')} Leave this running while you use Hermes or Odysseus. Ctrl+C to stop.\n`);
   });
+
+  if (autoUpdate) startBackgroundUpdateChecks(updateRepo);
 }
 
 main().catch((err) => {
