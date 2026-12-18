@@ -52,7 +52,7 @@ const os = require('os');
 const path = require('path');
 const readline = require('readline');
 
-const VERSION = '1.7.1';
+const VERSION = '1.8.0';
 
 // Set this to 'owner/repo' before building exes you hand out to other
 // people - it bakes the update source into the binary so they're never
@@ -147,8 +147,13 @@ const UPSTREAM_AGENT = new https.Agent({
 // is the only one advertised on /v1/models, and every proxied request has
 // its model field rewritten to it regardless of what the client asked for.
 // Override: FORCED_MODEL=some-other-id node hermes-bearer-proxy.js
-const FORCED_MODEL = process.env.FORCED_MODEL || 'claude-opus-5-5';
+const FORCED_MODEL = process.env.FORCED_MODEL || 'qwen3.7-plus';
 const STUB_MODELS = [FORCED_MODEL];
+
+// The Opus 5.5 request cleanup below (adaptive thinking, effort, max_tokens
+// floors, dropping sampling params) only applies when pinned to a Claude
+// model. Any other model just gets its model field rewritten.
+const CLAUDE_CLEANUP = /^claude-/i.test(FORCED_MODEL);
 
 // max_tokens is set per request: the client's own value, raised to at least
 //   a floor that depends on the effort level (thinking tokens count against
@@ -196,6 +201,11 @@ function applyModelSettings(body) {
     thinking: body.thinking?.type,
   };
   body.model = FORCED_MODEL;
+
+  if (!CLAUDE_CLEANUP) {
+    log.info(`    model ${before.model ?? '-'} -> ${body.model}`);
+    return body;
+  }
 
   if (body.thinking && body.thinking.type !== 'adaptive') {
     body.thinking = { type: 'adaptive' };
@@ -501,7 +511,7 @@ function openaiToAnthropicRequest(body) {
   // OpenAI-style effort: reasoning_effort (chat completions) or
   // reasoning.effort (responses-style). Hermes sends the former.
   const clientEffort = body.reasoning_effort ?? body.reasoning?.effort;
-  if (clientEffort !== undefined) anthropicBody.output_config = { effort: clientEffort };
+  if (CLAUDE_CLEANUP && clientEffort !== undefined) anthropicBody.output_config = { effort: clientEffort };
 
   return applyModelSettings(anthropicBody);
 }
@@ -1696,7 +1706,7 @@ async function main() {
     console.log(`   ${green('*')} listening on   ${cyan(`http://${LISTEN_HOST}:${LISTEN_PORT}`)}`);
     console.log(`   ${green('*')} forwarding to  ${cyan(`https://${TARGET_HOST}${TARGET_PORT !== 443 ? `:${TARGET_PORT}` : ''}`)}`);
     console.log(`   ${green('*')} pinned model   ${cyan(FORCED_MODEL)}`);
-    console.log(
+    if (CLAUDE_CLEANUP) console.log(
       `   ${green('*')} generation     ${cyan(`max_tokens by effort (8K-${MAX_TOKENS}), effort ${EFFORT ? `${EFFORT} (forced)` : 'from client'}`)}`
     );
     console.log(
